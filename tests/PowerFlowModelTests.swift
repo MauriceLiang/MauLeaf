@@ -66,7 +66,45 @@ enum PowerFlowModelTests {
               && MauLeafPowerFlow.display(.infinity) == "—"
               && MauLeafPowerFlow.display(8.41) == "8.4 W",
               "unknown watts are displayed as dashes, measured watts are compact")
-        print("PowerFlowModelTests: PASS (battery, adapter, charge, assist, unknown, stale/missing data)")
+        testStableTopology()
+        print("PowerFlowModelTests: PASS (battery, adapter, charge, assist, unknown, stale/missing data, mode hysteresis and confirmation)")
+    }
+
+    private static func testStableTopology() {
+        func sample(_ watts: Double?, input: Double = 12, connected: Bool? = true) -> MauLeafPowerFlow {
+            MauLeafPowerFlow(snapshot: .init(
+                percent: 80, isCharging: true, isFullyCharged: false,
+                isACConnected: connected, batteryPowerWatts: watts,
+                adapterInputWatts: input
+            ))
+        }
+        var stable = MauLeafPowerFlowStabilizer()
+        check(stable.accept(sample(8), at: 0).mode == .charging, "initial real charging is visible")
+        let firstRest = stable.accept(sample(0.1, input: 9), at: 2)
+        check(firstRest.mode == .charging && firstRest.batteryWatts == 0.1
+              && firstRest.adapterWatts == 9, "topology stays but watts remain fresh")
+        check(stable.accept(sample(8), at: 4).mode == .charging, "alternating sample cancels transition")
+        check(stable.accept(sample(0), at: 6).mode == .charging, "single resting sample is insufficient")
+        check(stable.accept(sample(0), at: 6.1).mode == .charging, "burst samples cannot confirm prematurely")
+        check(stable.accept(sample(0), at: 8).mode == .adapter, "sustained rest removes charging branch")
+        check(stable.accept(sample(0.4), at: 10).mode == .adapter
+              && stable.accept(sample(0.5), at: 12).mode == .adapter, "entry hysteresis rejects near-zero chatter")
+        check(stable.accept(sample(5), at: 14).mode == .adapter, "isolated charge pulse cannot insert branch")
+        check(stable.accept(sample(0), at: 16).mode == .adapter, "rest clears charge candidate")
+        check(stable.accept(sample(6), at: 18).mode == .adapter, "new charge candidate")
+        stable.resetCandidate()
+        check(stable.accept(sample(6), at: 20).mode == .adapter, "firmware operation invalidates prior candidate")
+        check(stable.accept(sample(6), at: 22).mode == .charging, "real sustained charging still appears")
+        let opposite = stable.accept(sample(-3), at: 24)
+        check(opposite.mode == .charging && opposite.batteryWatts == nil && opposite.systemWatts == nil,
+              "opposite current direction never appears as fictional charging watts")
+        check(stable.accept(sample(-3), at: 26).mode == .assisted, "sustained battery assist still appears")
+        check(stable.accept(sample(-5, connected: false), at: 26.1).mode == .battery,
+              "physical unplug is immediate")
+        check(stable.accept(sample(0, connected: true), at: 26.2).mode == .adapter,
+              "physical reconnect is immediate")
+        check(stable.accept(sample(nil, connected: nil), at: 26.3).mode == .unavailable,
+              "unknown physical state does not retain fictional flow")
     }
 
     private static func check(_ ok: @autoclosure () -> Bool, _ reason: String) {

@@ -81,7 +81,13 @@ final class ChargeManager: ObservableObject {
     @Published var autoApplyFeedback: AppText = "调整后自动应用"
     @Published var backendReady = false
     @Published private(set) var restoreReady = false
-    @Published var isBusy = false
+    @Published var isBusy = false {
+        didSet {
+            guard isBusy != oldValue else { return }
+            invalidatePowerFlowSampling()
+            if !isBusy { refreshPowerFlowOnly() }
+        }
+    }
     @Published private(set) var activeOperation: ChargeOperation?
     @Published private(set) var isPreparingToQuit = false
     @Published private(set) var didVerifyFirmwareOnQuit = false
@@ -113,6 +119,7 @@ final class ChargeManager: ObservableObject {
     private var powerFlowTimer: Timer?
     private var powerFlowGeneration = 0
     private var powerFlowReadInFlight = false
+    private var powerFlowStabilizer = MauLeafPowerFlowStabilizer()
     private var limitDebounce: Task<Void, Never>?
     private var latestBatteryObservation: MauLeafBatterySnapshot?
     private var consecutiveDischargeReadings = 0
@@ -865,9 +872,24 @@ final class ChargeManager: ObservableObject {
     /// Short-lived read-only AppleSMC telemetry runs off the main thread.
     /// A generation check discards a result after closing the menu or quitting.
     /// Never call the privileged Helper or schedule firmware changes here.
+    private var usesLivePowerFlow: Bool {
+        started && panelVisible && showPowerFlow && !isPreparingToQuit
+    }
+
+    private func invalidatePowerFlowSampling() {
+        powerFlowGeneration &+= 1
+        powerFlowStabilizer.resetCandidate()
+    }
+
+    private func publishPowerFlow(_ sample: MauLeafPowerFlow, immediate: Bool = false) {
+        let stable = powerFlowStabilizer.accept(
+            sample, at: ProcessInfo.processInfo.systemUptime, immediate: immediate
+        )
+        if powerFlow != stable { powerFlow = stable }
+    }
+
     private func refreshPowerFlowOnly() {
-        guard started, panelVisible, showPowerFlow, !isPreparingToQuit,
-              !powerFlowReadInFlight else { return }
+        guard usesLivePowerFlow, !isBusy, !powerFlowReadInFlight else { return }
         powerFlowReadInFlight = true
         let generation = powerFlowGeneration
         let read = powerFlowReader
@@ -876,9 +898,14 @@ final class ChargeManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.powerFlowReadInFlight = false
-                guard generation == self.powerFlowGeneration,
-                      self.panelVisible, self.showPowerFlow, !self.isPreparingToQuit else { return }
-                if self.powerFlow != sample { self.powerFlow = sample }
+                guard self.usesLivePowerFlow, !self.isBusy else { return }
+                guard generation == self.powerFlowGeneration else {
+                    // An operation or AC transition invalidated this sample.
+                    // Fetch a fresh sample only after the old worker returns.
+                    self.refreshPowerFlowOnly()
+                    return
+                }
+                self.publishPowerFlow(sample)
             }
         }
     }
@@ -886,7 +913,7 @@ final class ChargeManager: ObservableObject {
     private func restartPowerFlowTimer() {
         powerFlowTimer?.invalidate()
         powerFlowTimer = nil
-        powerFlowGeneration &+= 1
+        invalidatePowerFlowSampling()
         guard started, panelVisible, showPowerFlow, !isPreparingToQuit else { return }
         powerFlowTimer = Timer.scheduledTimer(
             withTimeInterval: Self.powerFlowRefreshInterval, repeats: true
@@ -1961,9 +1988,19 @@ final class ChargeManager: ObservableObject {
         updateDisplayedPowerFlow: Bool = true
     ) {
         let snapshot = batteryReader()
+        let physicalChanged = latestBatteryObservation?.isACConnected != snapshot.isACConnected
         recordPowerObservation(snapshot)
-        if updateDisplayedPowerFlow {
-            powerFlow = MauLeafPowerFlow(snapshot: snapshot)
+        if physicalChanged {
+            invalidatePowerFlowSampling()
+            // Physical plug/unplug is immediate, including while the live
+            // graph is open. Do not let older worker samples overwrite it.
+            publishPowerFlow(MauLeafPowerFlow(snapshot: snapshot), immediate: true)
+            refreshPowerFlowOnly()
+        } else if updateDisplayedPowerFlow && !usesLivePowerFlow {
+            // The collapsed status uses the registry without a new timer.
+            // While the graph is open, only live samples may update its watts
+            // and topology; ordinary registry events still drive safety/UI.
+            publishPowerFlow(MauLeafPowerFlow(snapshot: snapshot), immediate: true)
         }
         batteryPercent = snapshot.percent
         isAdapterConnected = snapshot.isACConnected == true

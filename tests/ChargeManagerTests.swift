@@ -253,10 +253,11 @@ private enum ChargeManagerTests {
             percent: 80, isCharging: false, isFullyCharged: false,
             isACConnected: true, batteryPowerWatts: 0, adapterInputWatts: 8
         )
+        var registrySample = sample
         let manager = ChargeManager(
             backend: FixtureNativeFirmwareBackend(),
             autoInstallNativeHelper: false,
-            batteryReader: { sample },
+            batteryReader: { registrySample },
             powerFlowReader: {
                 reads.increment()
                 return MauLeafPowerFlow(snapshot: sample)
@@ -269,13 +270,26 @@ private enum ChargeManagerTests {
         try check(manager.isPowerFlowTimerActiveForTesting,
                   "opening panel starts automatic two-second power polling")
         try await wait { reads.count > 0 }
+        // Registry charge status lags the actual live pack measurement.
+        // Neither the event nor its two delayed rechecks may overwrite the graph.
+        registrySample = MauLeafBatterySnapshot(
+            percent: 80, isCharging: true, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 9, adapterInputWatts: 20
+        )
+        manager.simulatePowerSourceNotificationForTesting()
+        try check(manager.powerFlow.mode == .adapter,
+                  "registry notification cannot overwrite the open live power diagram")
         let beforeTick = reads.count
         try await Task.sleep(nanoseconds: 2_400_000_000)
         try check(reads.count > beforeTick,
                   "auto two-second refresh reads power sensors on the worker")
+        try check(manager.powerFlow.mode == .adapter && manager.powerFlow.adapterWatts == 8,
+                  "lagged registry rechecks cannot oscillate topology or replace live watts")
         manager.showPowerFlow = false
         try check(!manager.isPowerFlowTimerActiveForTesting,
                   "hiding the diagram stops power polling")
+        try check(manager.powerFlow.mode == .charging,
+                  "collapsed status still receives registry data without live polling")
         manager.showPowerFlow = true
         try check(manager.isPowerFlowTimerActiveForTesting,
                   "enabling the diagram restarts power polling")

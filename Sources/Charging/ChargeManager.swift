@@ -123,6 +123,8 @@ final class ChargeManager: ObservableObject {
     private var dynamicReconcileTask: Task<Void, Never>?
     private var automaticUnplugRestoreTask: Task<Void, Never>?
     private var automaticReconnectApplyTask: Task<Void, Never>?
+    private var reconnectTaskGeneration = 0
+    private var observedDisconnect = false
     private var automaticUnplugRetryAfter: Date?
     /// Explicit user preference, separate from transient hardware activation.
     private var desiredLimitEnabled: Bool
@@ -352,33 +354,85 @@ final class ChargeManager: ObservableObject {
     /// previously enabled limiting; no automatic re-enable after manual
     /// disabling, logout or an unknown pre-existing firmware state.
     private func scheduleReconnectLimitResume() {
-        automaticReconnectApplyTask?.cancel()
-        automaticReconnectApplyTask = nil
-        guard started, !isPreparingToQuit, desiredLimitEnabled,
+        guard automaticReconnectApplyTask == nil,
+              started, !isPreparingToQuit, desiredLimitEnabled,
               UserDefaults.standard.bool(forKey: "nativeFirmwareWriteConfirmed"),
               isAdapterConnected, dynamicLastAC == true,
-              !isBusy, !fullOncePending, !helperNeedsUpgrade,
-              let state = currentState, !state.active,
-              !state.hasOriginalStateSnapshot, !state.restorePending,
-              state.writeSupported, !state.isActiveZeroed else { return }
+              !isBusy, !fullOncePending, !helperNeedsUpgrade, helperVersionVerified,
+              !helperStateUnknown, let state = currentState else { return }
+        // An AC-only deferred snapshot restore must finish before new limit
+        // writes. Never resume an unknown legacy or quit recovery task.
+        let pendingSnapshot = state.restorePending && state.hasOriginalStateSnapshot
+            && state.restoreSupported && state.writeSupported
+        let ready = !state.active && !state.hasOriginalStateSnapshot
+            && !state.restorePending && state.writeSupported && !state.isActiveZeroed
+        guard pendingSnapshot || ready else { return }
         let since = dynamicACStableSince ?? Date()
-        let remaining = max(0, dynamicSettleInterval - Date().timeIntervalSince(since))
+        // Shorten only an observed disconnect/reconnect in ordinary mode.
+        // Dynamic hold and startup/reboot retain their existing settling time.
+        let settle = observedDisconnect && !dynamicHoldEnabled
+            ? min(2.0, dynamicSettleInterval) : dynamicSettleInterval
+        let remaining = max(0, settle - Date().timeIntervalSince(since))
+        reconnectTaskGeneration &+= 1
+        let generation = reconnectTaskGeneration
         automaticReconnectApplyTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.reconnectTaskGeneration == generation {
+                    self.automaticReconnectApplyTask = nil
+                }
+            }
             try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-            guard !Task.isCancelled, let self, !self.isBusy,
+            guard !Task.isCancelled, !self.isBusy,
                   !self.isPreparingToQuit, self.desiredLimitEnabled,
                   self.isAdapterConnected, self.dynamicLastAC == true else { return }
             let a = self.batteryReader()
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit else { return }
             let b = self.batteryReader()
             guard a.isACConnected == true, b.isACConnected == true,
-                  (!self.dynamicHoldEnabled || b.precisePercent != nil) else { return }
-            guard let current = try? await self.backend.readState(),
-                  !current.active && !current.hasOriginalStateSnapshot,
-                  !current.restorePending && current.writeSupported,
-                  !current.isActiveZeroed,
-                  self.desiredLimitEnabled && self.isAdapterConnected else { return }
+                  (!self.dynamicHoldEnabled || (a.precisePercent != nil && b.precisePercent != nil)),
+                  let fresh = try? await self.backend.readState(),
+                  !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit,
+                  self.desiredLimitEnabled, self.dynamicLastAC == true,
+                  FirmwareLimitHelperProtocolVersion.isCompatible(fresh.helperVersion, build: fresh.helperBuildVersion)
+            else { return }
+
+            var current = fresh
+            if fresh.restorePending {
+                guard fresh.hasOriginalStateSnapshot, fresh.restoreSupported, fresh.writeSupported,
+                      self.batteryReader().isACConnected == true, !self.fullOncePending else { return }
+                // A dedicated Helper request is allowed to finish only an
+                // existing durable snapshot restore, never start a new one.
+                self.isBusy = true
+                self.activeOperation = .restoringLimit
+                do {
+                    current = try await self.backend.completePendingACRestore()
+                } catch {
+                    NSLog("MauLeaf AC reconnect recovery deferred: %@", String(describing: error))
+                    self.isBusy = false
+                    self.activeOperation = nil
+                    // Existing 20s safety fallback can retry; no hot loop.
+                    return
+                }
+                self.isBusy = false
+                self.activeOperation = nil
+                guard FirmwareLimitHelperProtocolVersion.isCompatible(current.helperVersion, build: current.helperBuildVersion)
+                else { return }
+                self.currentState = current
+                self.backendReady = current.writeSupported
+                self.restoreReady = current.restoreSupported
+            }
+            guard !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit,
+                  self.desiredLimitEnabled, !self.fullOncePending,
+                  self.dynamicLastAC == true, self.isAdapterConnected,
+                  self.batteryReader().isACConnected == true,
+                  !current.active, !current.hasOriginalStateSnapshot,
+                  !current.restorePending, current.writeSupported, !current.isActiveZeroed
+            else { return }
+            self.currentState = current
+            self.backendReady = current.writeSupported
+            self.restoreReady = current.restoreSupported
             await self.applyLimit(self.limit)
         }
     }
@@ -473,6 +527,7 @@ final class ChargeManager: ObservableObject {
         dynamicLastAC = external
         switch external {
         case .some(false):
+            observedDisconnect = true
             limitDebounce?.cancel()
             limitDebounce = nil
             dynamicACStableSince = nil
@@ -903,7 +958,7 @@ final class ChargeManager: ObservableObject {
             }
 
             let once = try await backend.oneTimeChargeStatus()
-            guard !isPreparingToQuit else { return }
+            guard !isPreparingToQuit, !isBusy else { return }
             updateFromNativeState(state, oneTime: once, status: "已读取原生固件状态。")
         } catch {
             guard !isPreparingToQuit else { return }
@@ -1018,7 +1073,9 @@ final class ChargeManager: ObservableObject {
                 && state.hasOriginalStateSnapshot && !state.restorePending {
                 scheduleUnpluggedFirmwareRestore()
             } else if isAdapterConnected {
-                if state.hasOriginalStateSnapshot && !oneTime.pending
+                if state.restorePending {
+                    scheduleReconnectLimitResume()
+                } else if state.hasOriginalStateSnapshot && !oneTime.pending
                     && (state.active || needsManagedBootReapply) {
                     scheduleDynamicHoldReconciliation()
                 } else if !state.hasOriginalStateSnapshot {

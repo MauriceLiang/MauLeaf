@@ -421,6 +421,39 @@ final class FirmwareLimitHelperService: NSObject, FirmwareLimitHelperProtocol {
         }
     }
 
+    /// Event-driven acceleration of the existing durable snapshot recovery.
+    /// No pending snapshot means no writes. Never supersede quit, uninstall,
+    /// legacy recovery or a one-time full-charge job.
+    func completePendingACRestore(withReply reply: @escaping (NSData?, NSString?) -> Void) {
+        do {
+            let response = try withHardwareWatchdog {
+                guard isAdministrator(), isOnACPower(), !pmsetReportsBatteryPower(),
+                      originalSnapshotLoadError == nil, legacyRestoreLoadError == nil,
+                      !FileManager.default.fileExists(atPath: quitRecoveryURL.path),
+                      !FileManager.default.fileExists(atPath: deferredUninstallURL.path) else {
+                    throw FirmwareLimitCoreError.externalPowerRequired
+                }
+                stateLock.lock()
+                let snapshot = originalStateSnapshot
+                let noOtherJob = pendingJob == nil && legacyRestoreRequest == nil
+                stateLock.unlock()
+                guard noOtherJob else {
+                    throw FirmwareLimitCoreError.transportFailure("Another recovery task is pending.")
+                }
+                guard snapshot?.restoreRequested == true else {
+                    return stateResponse(try readStateForDisplay())
+                }
+                // The normal restoration path rechecks identity, snapshot,
+                // power and each individual write. Preserve the reconnect
+                // baseline until the next authorized limit is applied.
+                return try restoreOriginalStateLocked(retainReconnectBaseline: true).state
+            }
+            reply(try JSONEncoder().encode(response) as NSData, nil)
+        } catch {
+            reply(nil, error.localizedDescription as NSString)
+        }
+    }
+
     func restoreOriginalState(withReply reply: @escaping (NSData?, NSString?) -> Void) {
         do {
             let response = try withHardwareWatchdog {

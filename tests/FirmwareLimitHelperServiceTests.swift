@@ -642,11 +642,22 @@ private enum FirmwareLimitHelperServiceTests {
                      reconnectTransport.upper == 80 && reconnectTransport.lower == 78 &&
                      Array(reconnectTransport.writes.dropFirst(beforeOffline)) == ["bfF0=00"],
                      "offline zero baseline recovery deactivates only, deferring zero writes")
+        let pendingACService = reconnectService()
+        let writesBeforeAC = reconnectTransport.writes.count
+        pendingACService.completePendingACRestore { _, error in reconnectError = error }
+        precondition(reconnectError != nil && reconnectTransport.writes.count == writesBeforeAC,
+                     "pending AC restore cannot write while disconnected")
         reconnectAC = true
-        reconnectService().restoreOriginalState { _, error in reconnectError = error }
+        pendingACService.completePendingACRestore { data, error in reconnectData = data; reconnectError = error }
         precondition(reconnectError == nil && reconnectTransport.activation == 0 &&
                      reconnectTransport.upper == 0 && reconnectTransport.lower == 0,
-                     "AC reconnect completes exact zero restoration")
+                     "AC event completes exact zero restoration without waiting for monitor")
+        let acRecovered = try JSONDecoder().decode(FirmwareLimitHelperStateResponse.self, from: reconnectData! as Data)
+        precondition(!acRecovered.restorePending && !acRecovered.hasOriginalStateSnapshot && acRecovered.hasReconnectBaseline)
+        let writesAfterAC = reconnectTransport.writes.count
+        pendingACService.completePendingACRestore { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectTransport.writes.count == writesAfterAC,
+                     "repeated event with no pending restore never writes")
 
         // Old boot records must not replace a newly observed zero baseline.
         reconnectTransport.upper = 85

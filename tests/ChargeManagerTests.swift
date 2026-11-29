@@ -597,7 +597,7 @@ private enum ChargeManagerTests {
         let manager = ChargeManager(
             backend: backend, autoInstallNativeHelper: false,
             batteryReader: { reading }, observePowerSourceChanges: false,
-            dynamicSettleInterval: 0.05
+            dynamicSettleInterval: 8.0
         )
         manager.start()
         try await wait { manager.backendReady && manager.currentState != nil }
@@ -634,6 +634,11 @@ private enum ChargeManagerTests {
             isACConnected: true, amperageMilliAmps: 400, precisePercent: 75.0
         )
         manager.simulatePowerSourceNotificationForTesting()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        try check(backend.applyCount == 1, "ordinary replug still waits for stable AC")
+        manager.simulatePowerSourceNotificationForTesting()
+        // The shared wait helper times out after about 3 seconds: a return
+        // to the old 8-second reconnect delay would fail this regression.
         try await wait { backend.applyCount == 2 && !manager.isBusy }
         try check(backend.state.active && backend.state.upper == 80
                   && backend.state.lower == 78 && manager.hasOriginalStateSnapshot,
@@ -696,14 +701,16 @@ private enum ChargeManagerTests {
         try check(!backend.state.active && manager.hasOriginalStateSnapshot
                   && !manager.isError && manager.popoverLimitStatus.source == "等待接电恢复",
                   "verified inactive pending zero restore uses the status pill without duplicate error feedback")
+        // No background tick or manual restore: AC event must complete it.
         backend.acConnected = true
-        _ = try await backend.restoreOriginalState()
         battery = MauLeafBatterySnapshot(
             percent: 75, isCharging: true, isFullyCharged: false,
             isACConnected: true, precisePercent: 75
         )
         manager.simulatePowerSourceNotificationForTesting()
         try await wait { backend.applyCount == 2 && backend.state.active && !manager.isBusy }
+        try check(backend.reconnectRestoreCount == 1 && !manager.restorePending,
+                  "AC event actively completes the pending restore without panel or 20s monitor")
         manager.toggleLimitFromCard()
         try await wait { !manager.hasOriginalStateSnapshot && !manager.isBusy }
         UserDefaults.standard.set(false, forKey: "nativeFirmwareWriteConfirmed")
@@ -1033,7 +1040,10 @@ private enum ChargeManagerTests {
 
     @MainActor
     private static func testOutdatedBuildWithCompatibleProtocolUpgrades() async throws {
-        try check(FirmwareLimitHelperProtocolVersion.isCompatible(9, build: FirmwareLimitHelperBuildVersion.current)
+        try check(FirmwareLimitHelperProtocolVersion.isCompatible(FirmwareLimitHelperProtocolVersion.current, build: FirmwareLimitHelperBuildVersion.current)
+                  && !FirmwareLimitHelperProtocolVersion.isCompatible(9, build: "1.8.1")
+                  && FirmwareLimitHelperProtocolVersion.canUpgradeFrom(9, build: "1.8.1")
+                  && !FirmwareLimitHelperProtocolVersion.isCompatible(FirmwareLimitHelperProtocolVersion.current, build: "1.8.1")
                   && !FirmwareLimitHelperProtocolVersion.isCompatible(9, build: "1.8.0")
                   && FirmwareLimitHelperProtocolVersion.canUpgradeFrom(9, build: "1.8.0")
                   && !FirmwareLimitHelperProtocolVersion.isCompatible(8, build: "1.4.9")

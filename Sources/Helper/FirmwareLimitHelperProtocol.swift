@@ -10,6 +10,7 @@ import Foundation
     func beginOneTimeCharge(upper: Int, lower: Int, confirmed: Bool, withReply reply: @escaping (NSData?, NSString?) -> Void)
     func cancelOneTimeCharge(withReply reply: @escaping (NSData?, NSString?) -> Void)
     func suspendLimitForReconnect(withReply reply: @escaping (NSData?, NSString?) -> Void)
+    func completePendingACRestore(withReply reply: @escaping (NSData?, NSString?) -> Void)
     func restoreOriginalState(withReply reply: @escaping (NSData?, NSString?) -> Void)
     func enqueueQuitRecovery(removeComponents: Bool, withReply reply: @escaping (NSData?, NSString?) -> Void)
     func oneTimeChargeStatus(withReply reply: @escaping (NSData?, NSString?) -> Void)
@@ -34,7 +35,7 @@ struct FirmwareLimitHelperInfoResponse: Codable, Equatable {
 /// this app. Any mismatch, including a newer Helper, uses the same
 /// service-only uninstall and reinstall path.
 enum FirmwareLimitHelperProtocolVersion {
-    static let current = 9
+    static let current = 10
     static let requiredBuild = FirmwareLimitHelperBuildVersion.current
 
     static func isCompatible(_ installed: Int, build: String? = nil) -> Bool {
@@ -53,7 +54,7 @@ enum FirmwareLimitHelperProtocolVersion {
 /// Increment this build whenever the privileged Helper implementation or
 /// its externally observable behavior changes.
 enum FirmwareLimitHelperBuildVersion {
-    static let current = "1.8.1"
+    static let current = "1.8.2"
 }
 
 struct FirmwareLimitHelperStateResponse: Codable, Equatable {

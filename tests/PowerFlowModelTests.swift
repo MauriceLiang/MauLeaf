@@ -67,43 +67,76 @@ enum PowerFlowModelTests {
               && MauLeafPowerFlow.display(8.41) == "8.4 W",
               "unknown watts are displayed as dashes, measured watts are compact")
         testStableTopology()
-        print("PowerFlowModelTests: PASS (battery, adapter, charge, assist, unknown, stale/missing data, mode hysteresis and confirmation)")
+        print("PowerFlowModelTests: PASS (battery, adapter, charge, assist, unknown, stale/missing data, asymmetric hysteresis, zero-watt exit and pulse rejection)")
     }
 
     private static func testStableTopology() {
-        func sample(_ watts: Double?, input: Double = 12, connected: Bool? = true) -> MauLeafPowerFlow {
+        func sample(_ watts: Double?, input: Double = 12, connected: Bool? = true,
+                    charging: Bool = true) -> MauLeafPowerFlow {
             MauLeafPowerFlow(snapshot: .init(
-                percent: 80, isCharging: true, isFullyCharged: false,
+                percent: 83, isCharging: charging, isFullyCharged: false,
                 isACConnected: connected, batteryPowerWatts: watts,
                 adapterInputWatts: input
             ))
         }
         var stable = MauLeafPowerFlowStabilizer()
         check(stable.accept(sample(8), at: 0).mode == .charging, "initial real charging is visible")
-        let firstRest = stable.accept(sample(0.1, input: 9), at: 2)
-        check(firstRest.mode == .charging && firstRest.batteryWatts == 0.1
-              && firstRest.adapterWatts == 9, "topology stays but watts remain fresh")
-        check(stable.accept(sample(8), at: 4).mode == .charging, "alternating sample cancels transition")
-        check(stable.accept(sample(0), at: 6).mode == .charging, "single resting sample is insufficient")
-        check(stable.accept(sample(0), at: 6.1).mode == .charging, "burst samples cannot confirm prematurely")
-        check(stable.accept(sample(0), at: 8).mode == .adapter, "sustained rest removes charging branch")
-        check(stable.accept(sample(0.4), at: 10).mode == .adapter
-              && stable.accept(sample(0.5), at: 12).mode == .adapter, "entry hysteresis rejects near-zero chatter")
-        check(stable.accept(sample(5), at: 14).mode == .adapter, "isolated charge pulse cannot insert branch")
-        check(stable.accept(sample(0), at: 16).mode == .adapter, "rest clears charge candidate")
-        check(stable.accept(sample(6), at: 18).mode == .adapter, "new charge candidate")
+        // Reproduce the exact fix3 screenshot: OS still reports charging,
+        // adapter input equals system watts, and the pack is at zero.
+        let stopped = stable.accept(sample(0, input: 5.6), at: 2)
+        check(stopped.mode == .adapter && stopped.batteryWatts == nil
+              && stopped.adapterWatts == 5.6 && stopped.systemWatts == 5.6,
+              "zero watts immediately removes the battery node and charging badge")
+
+        // Alternating zero/positive pulses must not reinsert the node.
+        for index in 0..<10 {
+            let time = 4.0 + Double(index) * 4
+            let pulse = stable.accept(sample(3, input: 9), at: time)
+            check(pulse.mode == .adapter && pulse.batteryWatts == nil
+                  && pulse.adapterWatts == 9 && pulse.systemWatts == 6,
+                  "single pulse is hidden without inventing system watts")
+            check(stable.accept(sample(0), at: time + 2).mode == .adapter,
+                  "rest resets the candidate; no branch flicker")
+        }
+        check(stable.accept(sample(0.4), at: 44).mode == .adapter
+              && stable.accept(sample(0.5), at: 46).mode == .adapter,
+              "entry hysteresis rejects near-zero chatter")
+        check(stable.accept(sample(6), at: 48).mode == .adapter, "new charge candidate")
+        check(stable.accept(sample(6), at: 48.1).mode == .adapter,
+              "burst observations cannot confirm prematurely")
         stable.resetCandidate()
-        check(stable.accept(sample(6), at: 20).mode == .adapter, "firmware operation invalidates prior candidate")
-        check(stable.accept(sample(6), at: 22).mode == .charging, "real sustained charging still appears")
-        let opposite = stable.accept(sample(-3), at: 24)
-        check(opposite.mode == .charging && opposite.batteryWatts == nil && opposite.systemWatts == nil,
-              "opposite current direction never appears as fictional charging watts")
-        check(stable.accept(sample(-3), at: 26).mode == .assisted, "sustained battery assist still appears")
-        check(stable.accept(sample(-5, connected: false), at: 26.1).mode == .battery,
+        check(stable.accept(sample(6), at: 50).mode == .adapter,
+              "firmware operation invalidates prior candidate")
+        check(stable.accept(sample(6), at: 52).mode == .charging,
+              "real sustained charging still appears")
+        check(stable.accept(sample(0.4), at: 54).mode == .charging,
+              "confirmed charging keeps lower exit threshold")
+        let rest = stable.accept(sample(0.3), at: 56)
+        check(rest.mode == .adapter && rest.batteryWatts == nil,
+              "near-zero exit threshold is immediate")
+        check(stable.accept(sample(6), at: 58).mode == .adapter
+              && stable.accept(sample(6), at: 60).mode == .charging,
+              "real charging resumes after spaced confirmation")
+        let opposite = stable.accept(sample(-3), at: 62)
+        check(opposite.mode == .adapter && opposite.batteryWatts == nil,
+              "direction reversal cannot retain a stale charging branch")
+        check(stable.accept(sample(-3), at: 64).mode == .assisted,
+              "sustained battery assist still appears")
+        check(stable.accept(sample(-0.4), at: 66).mode == .assisted,
+              "confirmed assist keeps lower exit threshold")
+        check(stable.accept(sample(0), at: 68).mode == .adapter,
+              "zero battery assist exits immediately")
+        check(stable.accept(sample(6), at: 70).mode == .adapter
+              && stable.accept(sample(nil), at: 72).mode == .adapter
+              && stable.accept(sample(6), at: 74).mode == .adapter,
+              "missing telemetry cancels candidate instead of faking power")
+        check(stable.accept(sample(-5, connected: false), at: 74.1).mode == .battery,
               "physical unplug is immediate")
-        check(stable.accept(sample(0, connected: true), at: 26.2).mode == .adapter,
+        check(stable.accept(sample(0, connected: true), at: 74.2, immediate: true).mode == .adapter,
               "physical reconnect is immediate")
-        check(stable.accept(sample(nil, connected: nil), at: 26.3).mode == .unavailable,
+        check(stable.accept(sample(0.4), at: 74.3, immediate: true).mode == .adapter,
+              "immediate registry update cannot create a marginal branch")
+        check(stable.accept(sample(nil, connected: nil), at: 74.4).mode == .unavailable,
               "unknown physical state does not retain fictional flow")
     }
 

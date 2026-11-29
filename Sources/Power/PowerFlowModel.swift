@@ -12,9 +12,6 @@ struct MauLeafPowerFlow: Equatable {
     /// Positive = into battery; negative = battery delivering power.
     let batteryWatts: Double?
     let systemWatts: Double?
-    // Preserve the signed measurement even when the visible topology has
-    // no battery node. This is display-only, never an SMC write condition.
-    private let measuredBatteryWatts: Double?
 
     var externalConnected: Bool? {
         switch mode {
@@ -30,11 +27,9 @@ struct MauLeafPowerFlow: Equatable {
             adapterWatts = nil
             batteryWatts = nil
             systemWatts = nil
-            measuredBatteryWatts = nil
             return
         }
         let pack = Self.validSigned(snapshot.batteryPowerWatts)
-        measuredBatteryWatts = pack
         let input = connected ? Self.valid(snapshot.adapterInputWatts) : nil
         // The telemetry dictionary can be stale after a plug/unplug.
         // Do not mix unrelated samples into a false, balanced flow.
@@ -62,35 +57,20 @@ struct MauLeafPowerFlow: Equatable {
     }
 
     private init(mode: Mode, adapterWatts: Double?, batteryWatts: Double?,
-                 systemWatts: Double?, measuredBatteryWatts: Double?) {
+                 systemWatts: Double?) {
         self.mode = mode
         self.adapterWatts = adapterWatts
         self.batteryWatts = batteryWatts
         self.systemWatts = systemWatts
-        self.measuredBatteryWatts = measuredBatteryWatts
     }
 
-    // Keep the confirmed topology during a transient sample, but never
-    // carry forward old watts or manufacture a battery-flow measurement.
-    fileprivate func displaying(_ confirmed: Mode) -> Self {
-        guard confirmed != mode, externalConnected == true else { return self }
-        let pack: Double?
-        switch confirmed {
-        case .charging: pack = measuredBatteryWatts.flatMap { $0 >= 0 ? $0 : nil }
-        case .assisted: pack = measuredBatteryWatts.flatMap { $0 <= 0 ? $0 : nil }
-        default: pack = nil
-        }
-        // A contradictory direction cannot supply a valid balanced total.
-        let load: Double?
-        if confirmed == .adapter {
-            load = systemWatts
-        } else if let input = adapterWatts, let pack, input - pack >= 0 {
-            load = Self.valid(input - pack)
-        } else {
-            load = nil
-        }
-        return Self(mode: confirmed, adapterWatts: adapterWatts, batteryWatts: pack,
-                    systemWatts: load, measuredBatteryWatts: measuredBatteryWatts)
+    // A not-yet-confirmed battery flow must not create a zero-watt node
+    // or retain the previous direction. Keep the current measured values;
+    // never reinterpret all adapter input as system load during a pulse.
+    fileprivate var adapterOnlyWhileConfirming: Self {
+        guard externalConnected == true, mode != .adapter else { return self }
+        return Self(mode: .adapter, adapterWatts: adapterWatts, batteryWatts: nil,
+                    systemWatts: systemWatts)
     }
 
     private static func valid(_ value: Double?) -> Double? {
@@ -113,11 +93,10 @@ struct MauLeafPowerFlow: Equatable {
     }
 }
 
-// Display topology is deliberately independent of firmware policy. A genuine
-// physical connection change is immediate; within one AC session, require
-// two spaced observations before inserting/removing a battery branch.
-// Existing active flow has the original 0.3 W exit threshold; entering a
-// different flow from the resting topology requires at least 0.6 W.
+// Display-only asymmetric hysteresis. A zero/near-zero battery measurement
+// exits the battery branch immediately (0.3 W model threshold). Re-entry
+// within an AC session requires two spaced samples at or above 0.6 W.
+// Never draw a stale charging node on top of an opposite or zero current.
 struct MauLeafPowerFlowStabilizer {
     private(set) var confirmed: MauLeafPowerFlow.Mode?
     private var candidate: MauLeafPowerFlow.Mode?
@@ -132,29 +111,55 @@ struct MauLeafPowerFlowStabilizer {
 
     mutating func accept(_ sample: MauLeafPowerFlow, at uptime: TimeInterval,
                          immediate: Bool = false) -> MauLeafPowerFlow {
-        guard let previous = confirmed, !immediate,
-              sample.externalConnected == true,
-              previous == .adapter || previous == .charging || previous == .assisted else {
+        // Actual disconnect and unknown connection must not be delayed.
+        guard sample.externalConnected == true else {
             confirmed = sample.mode
             resetCandidate()
             return sample
         }
 
-        var proposed = sample.mode
-        if proposed != previous, (proposed == .charging || proposed == .assisted),
-           abs(sample.batteryWatts ?? 0) < Self.entryWatts {
-            proposed = .adapter
-        }
-        if proposed == previous {
+        // This includes a valid zero measurement even if macOS still reports
+        // IsCharging. Never retain a battery branch or its old watts here.
+        if sample.mode == .adapter {
+            confirmed = .adapter
             resetCandidate()
-        } else if proposed != candidate {
-            candidate = proposed
+            return sample
+        }
+
+        // A consistent existing flow keeps the lower exit threshold.
+        if !immediate, confirmed == sample.mode {
+            resetCandidate()
+            return sample
+        }
+
+        // A direction reversal removes the previous branch immediately.
+        // A marginal pulse cannot establish a new branch, even on an
+        // immediate registry update or initial connection observation.
+        let strongEnough = abs(sample.batteryWatts ?? 0) >= Self.entryWatts
+        guard strongEnough else {
+            confirmed = .adapter
+            resetCandidate()
+            return sample.adapterOnlyWhileConfirming
+        }
+
+        // Initial/explicit physical-source updates remain immediate, but
+        // ordinary live samples within the same AC session must confirm.
+        if immediate || confirmed == nil || confirmed == .battery || confirmed == .unavailable {
+            confirmed = sample.mode
+            resetCandidate()
+            return sample
+        }
+
+        confirmed = .adapter
+        if sample.mode != candidate {
+            candidate = sample.mode
             candidateSince = uptime
         } else if let since = candidateSince,
                   uptime - since >= Self.minimumConfirmationInterval {
-            confirmed = proposed
+            confirmed = sample.mode
             resetCandidate()
+            return sample
         }
-        return sample.displaying(confirmed ?? sample.mode)
+        return sample.adapterOnlyWhileConfirming
     }
 }

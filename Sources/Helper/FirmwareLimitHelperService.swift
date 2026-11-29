@@ -176,7 +176,7 @@ final class FirmwareLimitHelperService: NSObject, FirmwareLimitHelperProtocol {
                     synchronizeMagSafeLEDLocked(state)
                     return state
                 } catch {
-                    releaseMagSafeLEDLocked()
+                    releaseMagSafeLEDLocked(endSession: false)
                     throw error
                 }
             }
@@ -203,19 +203,22 @@ final class FirmwareLimitHelperService: NSObject, FirmwareLimitHelperProtocol {
             && originalSnapshotLoadError == nil && legacyRestoreLoadError == nil
             && !FileManager.default.fileExists(atPath: quitRecoveryURL.path)
             && !FileManager.default.fileExists(atPath: deferredUninstallURL.path)
-        guard owns || led.hasMarker else { return }
         if owns {
             led.synchronize(state: state, observation: magSafeObservation(),
                             ownsChargeLimit: true, authorized: magSafeWriteAuthorized)
         } else {
-            led.restoreAutomatic(authorized: magSafeWriteAuthorized)
+            led.endSession(authorized: magSafeWriteAuthorized)
         }
         if led.needsRelease { startMonitoring() }
     }
 
-    private func releaseMagSafeLEDLocked() {
-        guard let led = magSafeLED, led.hasMarker else { return }
-        led.restoreAutomatic(authorized: magSafeWriteAuthorized)
+    private func releaseMagSafeLEDLocked(endSession: Bool = true) {
+        guard let led = magSafeLED else { return }
+        if endSession {
+            led.endSession(authorized: magSafeWriteAuthorized)
+        } else {
+            led.restoreAutomatic(authorized: magSafeWriteAuthorized)
+        }
         if led.needsRelease { startMonitoring() }
     }
 
@@ -987,7 +990,7 @@ final class FirmwareLimitHelperService: NSObject, FirmwareLimitHelperProtocol {
     private func monitorOneTimeChargeLocked() {
         // Retry only an outstanding LED handoff using the existing recovery
         // timer. Ordinary green holding relies on existing App status reads.
-        if magSafeLED?.needsRelease == true { releaseMagSafeLEDLocked() }
+        if magSafeLED?.needsRelease == true { releaseMagSafeLEDLocked(endSession: false) }
         if FileManager.default.fileExists(atPath: quitRecoveryURL.path) {
             do { try processQuitRecoveryLocked() }
             catch { NSLog("MauLeaf quit recovery will retry: %@", error.localizedDescription) }

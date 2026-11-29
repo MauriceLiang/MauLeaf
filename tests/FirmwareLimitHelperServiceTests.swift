@@ -33,6 +33,18 @@ private final class HelperFakeTransport: FirmwareLimitTransport {
     }
 }
 
+private final class ReconnectLEDTransport: MagSafeLEDTransport {
+    var value: UInt8 = 4
+    var failGreen = true
+    var commands: [UInt8] = []
+    func readMagSafeLED() throws -> UInt8 { value }
+    func writeMagSafeLED(_ value: UInt8) throws {
+        commands.append(value)
+        if value == 3 && failGreen { throw NSError(domain: "test-replug", code: 1) }
+        self.value = value == 0 ? 4 : value
+    }
+}
+
 @main
 private enum FirmwareLimitHelperServiceTests {
     static func main() throws {
@@ -550,6 +562,52 @@ private enum FirmwareLimitHelperServiceTests {
             )
         }
         var reconnectError: NSString?
+        // Same Helper instance: failed LED attempt, unplug/replug and quick quit.
+        let reconnectLED = ReconnectLEDTransport()
+        let ledService = FirmwareLimitHelperService(
+            transport: reconnectTransport, identityProvider: { identity },
+            isOnACPower: { reconnectAC }, isAdministrator: { true },
+            batteryObservation: {
+                FirmwareLimitBatteryObservation(percent: 80, fullyCharged: false, externalConnected: reconnectAC)
+            },
+            pmsetReportsBatteryPower: { !reconnectAC }, isChargingNow: { false },
+            jobURL: reconnectDir.appendingPathComponent("one-time-charge.json"),
+            originalStateURL: reconnectDir.appendingPathComponent("original-firmware-state.json"),
+            restoreRequestURL: reconnectDir.appendingPathComponent("restore-original-state.pending"),
+            backgroundRecoveryURL: reconnectDir.appendingPathComponent("background-recovery.pending"),
+            legacyRestoreURL: reconnectDir.appendingPathComponent("legacy-restore.json"),
+            deferredUninstallURL: reconnectDir.appendingPathComponent("deferred-uninstall.pending"),
+            deferredUninstallScriptURL: quitFinalizer,
+            bootSessionProvider: { bootID }, monitorEnabled: false,
+            ledTransport: reconnectLED, ledObservation: {
+                MagSafeLEDObservation(externalConnected: reconnectAC, isCharging: false,
+                    isFullyCharged: false, rawPercent: 80, magSafeConnected: reconnectAC)
+            }
+        )
+        let ledMarker = reconnectDir.appendingPathComponent("magsafe-led.pending")
+        ledService.applyLimit(upper: 80, lower: 78, confirmed: true) { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.commands == [3, 0] && !FileManager.default.fileExists(atPath: ledMarker.path))
+        reconnectAC = false
+        ledService.suspendLimitForReconnect { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectTransport.activation == 0)
+        reconnectAC = true
+        reconnectLED.failGreen = false
+        ledService.applyLimit(upper: 80, lower: 78, confirmed: true) { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.value == 3 && FileManager.default.fileExists(atPath: ledMarker.path))
+        ledService.restoreOriginalState { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.value == 4)
+        reconnectLED.failGreen = true
+        ledService.applyLimit(upper: 80, lower: 78, confirmed: true) { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.commands.suffix(2) == [3, 0])
+        ledService.enqueueQuitRecovery(removeComponents: false) { _, error in reconnectError = error }
+        precondition(reconnectError == nil)
+        ledService.runOneTimeMonitorTickForTesting()
+        reconnectLED.failGreen = false
+        ledService.applyLimit(upper: 80, lower: 78, confirmed: true) { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.value == 3, "Quick reopen on same Helper must not inherit failed band")
+        ledService.restoreOriginalState { _, error in reconnectError = error }
+        precondition(reconnectError == nil && reconnectLED.value == 4 && reconnectTransport.activation == 0)
+
         reconnectService().applyLimit(upper: 80, lower: 78, confirmed: true) { _, error in reconnectError = error }
         precondition(reconnectError == nil)
         reconnectAC = false

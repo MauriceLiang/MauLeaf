@@ -17,12 +17,19 @@ final class MagSafeLEDController {
     private let lock = NSRecursiveLock()
     private var ownedBand: FirmwareLimitState?
     private var failedBand: FirmwareLimitState?
+    private var failedAttempts = 0
+    private var nextAttemptAt: TimeInterval = 0
+    private let uptime: () -> TimeInterval
+    private static let retryDelays: [TimeInterval] = [5, 20]
+    private static let maxAttempts = 3
 
     init(transport: MagSafeLEDTransport, marker: URL,
-         wait: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
+         wait: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.transport = transport
         self.marker = marker
         self.wait = wait
+        self.uptime = uptime
     }
 
     var hasMarker: Bool {
@@ -49,12 +56,21 @@ final class MagSafeLEDController {
         let wantsGreen = MagSafeLEDPolicy.wantsGreen(
             state: state, observation: observation, ownsChargeLimit: ownsChargeLimit,
             ownsSameBand: hasMarker && ownedBand == state)
+        if failedBand != state { clearFailure() }
         guard wantsGreen else {
-            failedBand = nil
+            // Unknown observations must not renew an exhausted retry budget.
+            if !ownsChargeLimit || !state.isActive ||
+                observation.externalConnected == false ||
+                observation.isCharging == true || observation.isFullyCharged == true ||
+                (observation.rawPercent.map { $0.isFinite && $0 <= Double(state.lower) } == true) {
+                clearFailure()
+            }
             restoreAutomatic(authorized: authorized)
             return
         }
-        guard failedBand != state else { return }
+        if failedBand == state {
+            guard failedAttempts < Self.maxAttempts, uptime() >= nextAttemptAt else { return }
+        }
         do {
             let value = try transport.readMagSafeLED()
             // Do not take ownership of a green LED already controlled by macOS.
@@ -75,19 +91,40 @@ final class MagSafeLEDController {
             try transport.writeMagSafeLED(0x03)
             // Verified hardware updates asynchronously: do not treat an
             // immediate read of the previous value as a write failure.
-            for _ in 0..<3 {
-                wait(0.05)
+            for delay in [0.05, 0.10, 0.20, 0.40] {
+                wait(delay)
                 if try transport.readMagSafeLED() == 0x03 {
                     ownedBand = state
+                    clearFailure()
                     return
                 }
             }
             throw NSError(domain: "MauLeaf.MagSafeLED", code: 1)
         } catch {
             failedBand = state
-            NSLog("MauLeaf MagSafe LED override unavailable; charging control unchanged: %@", error.localizedDescription)
+            failedAttempts += 1
+            if failedAttempts < Self.maxAttempts {
+                nextAttemptAt = uptime() + Self.retryDelays[failedAttempts - 1]
+            }
+            NSLog("MauLeaf MagSafe LED override unavailable (attempt %d/%d); charging control unchanged: %@",
+                  failedAttempts, Self.maxAttempts, String(describing: error))
             restoreAutomatic(authorized: authorized)
         }
+    }
+
+    private func clearFailure() {
+        failedBand = nil
+        failedAttempts = 0
+        nextAttemptAt = 0
+    }
+
+    // End a real limit session even when a failed override left no marker.
+    // Failure handoff itself must not reset the retry budget.
+    func endSession(authorized: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        clearFailure()
+        restoreAutomatic(authorized: authorized)
     }
 
     func restoreAutomatic(authorized: Bool) {

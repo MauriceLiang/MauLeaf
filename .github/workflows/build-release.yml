@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry') && github.event.pull_request.head.sha || inputs.release_tag || github.ref }}
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Run tests
         run: bash tests/run.sh
       - name: Upload rendered UI verification images
@@ -50,13 +50,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry') && github.event.pull_request.head.sha || github.ref }}
       - name: Build and verify arm64 DMG
         env:
           TARGET_ARCH: arm64
-          BUILD_NUMBER: ${{ (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry') && '1003005' || '8000' }}
-          FIX_CANDIDATE: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry' }}
+          BUILD_NUMBER: '8000'
         shell: bash
         run: |
           set -euo pipefail
@@ -71,10 +68,6 @@ jobs:
             | sort -n | tail -n 1)"
           next_preview=$((${latest:-0} + 1))
           export RELEASE_LABEL="${RELEASE_VERSION}-preview.${next_preview}"
-          if [[ "$FIX_CANDIDATE" == "true" ]]; then
-            [[ "$RELEASE_VERSION" == "1.3.0" ]] || exit 1
-            export RELEASE_LABEL="1.3.0-fix5"
-          fi
           echo "PR-only candidate: ${RELEASE_LABEL} (no release tag)"
           bash Scripts/ci/package-macos.sh
           test -s "dist/MauLeaf-${RELEASE_LABEL}-macos-arm64.dmg"
@@ -89,43 +82,6 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
           retention-days: 7
-
-  # Temporary trusted-branch fix prerelease. Remove before merging.
-  publish-fix5:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry'
-    needs: [test, package-smoke]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: mauleaf-arm64-pr-${{ github.event.pull_request.number }}
-          path: artifacts
-      - name: Publish immutable tested fix candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FIX_SHA: ${{ github.event.pull_request.head.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag=v1.3.0-fix5
-          test "$(git rev-parse HEAD)" = "$FIX_SHA"
-          test -s artifacts/MauLeaf-1.3.0-fix5-macos-arm64.dmg
-          test "$(tr -d '[:space:]' < VERSION)" = "1.3.0"
-          grep -Fq 'static let current = "1.8.2"' Sources/Helper/FirmwareLimitHelperProtocol.swift
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 || gh release view "$tag" >/dev/null 2>&1; then
-            echo "Refusing to overwrite an existing fix tag or release." >&2
-            exit 1
-          fi
-          (cd artifacts && sha256sum *.dmg > SHA256SUMS.txt)
-          gh release create "$tag" artifacts/MauLeaf-1.3.0-fix5-macos-arm64.dmg artifacts/SHA256SUMS.txt --target "$FIX_SHA" --prerelease --title "MauLeaf $tag (Preview)" --notes-file docs/releases/v1.3.0-fix5.md
-          mkdir verified-release
-          gh release download "$tag" --pattern '*.dmg' --pattern SHA256SUMS.txt --dir verified-release
-          (cd verified-release && sha256sum -c SHA256SUMS.txt)
 
   prepare:
     if: >-

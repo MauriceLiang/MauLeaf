@@ -49,10 +49,14 @@ fi
 if [[ "$STABLE_TAG" == "v1.1.0" ]]; then
   preview_prefixes+=("v1.0.0-preview." "v1.0.0-fix")
 fi
+if [[ "$STABLE_TAG" == "v1.3.5" ]]; then
+  preview_prefixes+=("v1.3.0-preview." "v1.3.0-fix")
+fi
 superseded_preview() {
   local tag="$1" prefix
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ||
-     ( "$STABLE_TAG" == "v1.1.0" && "$tag" =~ ^v1\.0\.0-fix[0-9]+$ ) ]] || return 1
+     ( "$STABLE_TAG" == "v1.1.0" && "$tag" =~ ^v1\.0\.0-fix[0-9]+$ ) ||
+     ( "$STABLE_TAG" == "v1.3.5" && "$tag" =~ ^v1\.3\.0-fix[1-5]$ ) ]] || return 1
   for prefix in "${preview_prefixes[@]}"; do
     [[ "$tag" == "$prefix"* ]] && return 0
   done

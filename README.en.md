@@ -22,7 +22,7 @@
 **MauLeaf** is a free, open-source **macOS battery charge limiter and battery care app for Apple Silicon MacBook**. Built with SwiftUI + AppKit and a native AppleSMC controller, it focuses on **charging limits** and **one-time full charge**. It lives in the menu bar as a green leaf, with no separate window or batt dependency. **Firmware writes currently support only one verified M1 Pro hardware profile**, as detailed below.
 
 > [!NOTE]
-> **MauLeaf v1.3.0**: App 1.3.0 / Helper 1.8.0 / XPC v9. Adds guarded MagSafe 3 LED control and a single dark appearance, with no appearance setting. Existing charge-limit, disconnect recovery and fast-quit behavior is retained. [Stable release notes](docs/releases/v1.3.0.md).
+> **MauLeaf v1.3.5**: App 1.3.5 / Helper 1.8.2 / XPC v10. Fixes MagSafe 3 green LED recovery, accelerates charge-limit restoration on AC reconnect, and stabilizes live power-flow state across popover reopening. Retains the dark interface, firmware recovery safeguards and lightweight design. [Stable release notes](docs/releases/v1.3.5.md).
 
 > [!CAUTION]
 > **A stable release does not imply universal hardware support.** New firmware charging-limit writes are restricted to **MacBookPro18,1 (M1 Pro) + macOS 15 + mBoot-20457.41.3 + arm64**. macOS 26/27, Intel, and unverified devices cannot activate new limits. Battery viewing may still work on other devices. Actual charge-stop and resume percentages have not yet completed full physical validation; successful register read-back is not proof of real charging behavior.

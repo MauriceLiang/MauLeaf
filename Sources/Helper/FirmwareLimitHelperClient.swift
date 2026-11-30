@@ -7,6 +7,7 @@ protocol NativeFirmwareBackend {
     func beginOneTimeCharge(upper: Int, lower: Int, confirmed: Bool) async throws -> FirmwareLimitHelperOperationResponse
     func cancelOneTimeCharge() async throws -> FirmwareLimitHelperOperationResponse
     func suspendLimitForReconnect() async throws -> FirmwareLimitHelperOperationResponse
+    func completePendingACRestore() async throws -> FirmwareLimitHelperStateResponse
     func restoreOriginalState() async throws -> FirmwareLimitHelperOperationResponse
     func enqueueQuitRecovery(removeComponents: Bool) async throws -> FirmwareLimitQuitRecoveryResponse
     func oneTimeChargeStatus() async throws -> FirmwareLimitHelperOneTimeStatusResponse
@@ -59,6 +60,10 @@ final class FirmwareLimitHelperClient: NativeFirmwareBackend {
 
     func suspendLimitForReconnect() async throws -> FirmwareLimitHelperOperationResponse {
         try await request { proxy, reply in proxy.suspendLimitForReconnect(withReply: reply) }
+    }
+
+    func completePendingACRestore() async throws -> FirmwareLimitHelperStateResponse {
+        try await request { proxy, reply in proxy.completePendingACRestore(withReply: reply) }
     }
 
     func restoreOriginalState() async throws -> FirmwareLimitHelperOperationResponse {

@@ -22,6 +22,7 @@ final class FixtureNativeFirmwareBackend: NativeFirmwareBackend {
     var beginCount = 0
     var cancelCount = 0
     var restoreCount = 0
+    var reconnectRestoreCount = 0
     var quitHandoffCount = 0
     var quitHandoffRemove = false
     var failQuitHandoff = false
@@ -174,6 +175,23 @@ final class FixtureNativeFirmwareBackend: NativeFirmwareBackend {
             )
         }
         return FirmwareLimitHelperOperationResponse(state: state, oneTimePending: pending, message: restored.message)
+    }
+
+    func completePendingACRestore() async throws -> FirmwareLimitHelperStateResponse {
+        guard acConnected, !pending, !pendingLegacyRestore else { throw FixtureBackendError.injected }
+        guard originalSnapshot?.restoreRequested == true else { return state }
+        reconnectRestoreCount += 1
+        var baseline = originalSnapshot
+        let restored = try await restoreOriginalState()
+        if var saved = baseline, !restored.state.active, !restored.state.hasOriginalStateSnapshot {
+            saved.restoreRequested = false
+            baseline = saved
+            reconnectBaseline = baseline
+            state = FirmwareLimitHelperStateResponse(
+                state: saved.state, identity: identity, hasReconnectBaseline: true
+            )
+        }
+        return state
     }
 
     func restoreOriginalState() async throws -> FirmwareLimitHelperOperationResponse {

@@ -78,14 +78,57 @@ enum MagSafeLEDTests {
         fake.failAuto = false
         restarted.restoreAutomatic(authorized: true)
         precondition(!restarted.hasMarker && fake.commands.last == 0)
-        // Failed verification must release automatically and never loop writes.
-        let failing = MagSafeLEDController(transport: fake, marker: marker, wait: { _ in })
+        // Verify delayed readback and bounded retries without a wall-clock sleep.
+        var elapsed: TimeInterval = 0
+        let slow = MagSafeLEDController(transport: fake, marker: marker, wait: { delay in
+            elapsed += delay
+            if elapsed >= 0.3 { fake.advance() }
+        })
+        slow.synchronize(state: active, observation: observation(80), ownsChargeLimit: true, authorized: true)
+        precondition(fake.value == 3 && slow.hasMarker && elapsed >= 0.3)
+        slow.endSession(authorized: true)
+        var clock: TimeInterval = 0
+        let failing = MagSafeLEDController(transport: fake, marker: marker, wait: { _ in fake.advance() },
+                                           uptime: { clock })
         fake.ignoreGreen = true
-        failing.synchronize(state: active, observation: observation(80), ownsChargeLimit: true, authorized: true)
+        func retrySync(_ obs: MagSafeLEDObservation? = nil) {
+            failing.synchronize(state: active, observation: obs ?? observation(80), ownsChargeLimit: true, authorized: true)
+        }
+        retrySync()
         precondition(fake.commands.suffix(2) == [3, 0] && !failing.hasMarker)
         let failedCount = fake.commands.count
-        failing.synchronize(state: active, observation: observation(80), ownsChargeLimit: true, authorized: true)
+        retrySync()
+        clock = 4
+        retrySync()
         precondition(fake.commands.count == failedCount)
-        print("MagSafeLEDTests: PASS (policy, asynchronous readback, hysteresis, fail closed, durable handoff, no repeated writes)")
+        clock = 5
+        retrySync()
+        precondition(fake.commands.count == failedCount + 2)
+        clock = 24
+        retrySync()
+        precondition(fake.commands.count == failedCount + 2)
+        clock = 25
+        retrySync()
+        let exhausted = fake.commands.count
+        precondition(exhausted == failedCount + 4)
+        clock = 1000
+        retrySync()
+        retrySync(observation(nil, charging: nil, ac: nil, magSafe: false))
+        retrySync()
+        precondition(fake.commands.count == exhausted, "Exhausted budget and unknown observations must not loop")
+        failing.endSession(authorized: true)
+        fake.ignoreGreen = false
+        retrySync()
+        precondition(fake.commands.count == exhausted + 1 && fake.value == 3 && failing.hasMarker)
+        failing.endSession(authorized: true)
+        fake.ignoreGreen = true
+        retrySync()
+        let transientCount = fake.commands.count
+        fake.ignoreGreen = false
+        clock += 5
+        retrySync()
+        precondition(fake.commands.count == transientCount + 1 && fake.value == 3 && failing.hasMarker)
+        failing.endSession(authorized: true)
+        print("MagSafeLEDTests: PASS (policy, delayed readback, hysteresis, bounded retry, unknown observations, same-band session reset, durable handoff)")
     }
 }

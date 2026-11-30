@@ -8,6 +8,7 @@ import QuartzCore
 final class ChargeManager: ObservableObject {
     /// Status Trio-style fast read-only watt sampling while the panel is open.
     static let powerFlowRefreshInterval: TimeInterval = 2
+    private static let powerFlowCacheMaxAge: TimeInterval = 5
 
     @Published var batteryPercent: Int?
     @Published var batteryStateText = "正在读取电池状态…"
@@ -27,6 +28,8 @@ final class ChargeManager: ObservableObject {
             restartPowerFlowTimer()
             if panelVisible {
                 if showPowerFlow {
+                    prepareLivePowerFlowPresentation()
+                    readSystemBattery(allowDynamicScheduling: false)
                     refreshPowerFlowOnly()
                 } else {
                     // Update the status badge immediately from the native
@@ -81,7 +84,13 @@ final class ChargeManager: ObservableObject {
     @Published var autoApplyFeedback: AppText = "调整后自动应用"
     @Published var backendReady = false
     @Published private(set) var restoreReady = false
-    @Published var isBusy = false
+    @Published var isBusy = false {
+        didSet {
+            guard isBusy != oldValue else { return }
+            invalidatePowerFlowSampling()
+            if !isBusy { refreshPowerFlowOnly() }
+        }
+    }
     @Published private(set) var activeOperation: ChargeOperation?
     @Published private(set) var isPreparingToQuit = false
     @Published private(set) var didVerifyFirmwareOnQuit = false
@@ -97,6 +106,7 @@ final class ChargeManager: ObservableObject {
     private let autoInstallNativeHelper: Bool
     private let batteryReader: () -> MauLeafBatterySnapshot
     private let powerFlowReader: () -> MauLeafPowerFlow
+    private let powerFlowClock: () -> TimeInterval
     private let observePowerSourceChanges: Bool
     private var powerSourceObserver: MauLeafPowerSourceObserver?
     private var powerRecheckTask: Task<Void, Never>?
@@ -113,6 +123,9 @@ final class ChargeManager: ObservableObject {
     private var powerFlowTimer: Timer?
     private var powerFlowGeneration = 0
     private var powerFlowReadInFlight = false
+    // Registry-only status never mutates the live diagram's filter or cache.
+    private var powerFlowStabilizer = MauLeafPowerFlowStabilizer()
+    private var lastLivePowerFlow: (flow: MauLeafPowerFlow, sampledAt: TimeInterval)?
     private var limitDebounce: Task<Void, Never>?
     private var latestBatteryObservation: MauLeafBatterySnapshot?
     private var consecutiveDischargeReadings = 0
@@ -123,6 +136,8 @@ final class ChargeManager: ObservableObject {
     private var dynamicReconcileTask: Task<Void, Never>?
     private var automaticUnplugRestoreTask: Task<Void, Never>?
     private var automaticReconnectApplyTask: Task<Void, Never>?
+    private var reconnectTaskGeneration = 0
+    private var observedDisconnect = false
     private var automaticUnplugRetryAfter: Date?
     /// Explicit user preference, separate from transient hardware activation.
     private var desiredLimitEnabled: Bool
@@ -165,11 +180,13 @@ final class ChargeManager: ObservableObject {
         powerFlowReader: (() -> MauLeafPowerFlow)? = nil,
         observePowerSourceChanges: Bool? = nil,
         dynamicSettleInterval: TimeInterval = 8.0,
-        rebootSettleInterval: TimeInterval = 15.0
+        rebootSettleInterval: TimeInterval = 15.0,
+        powerFlowClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.backend = backend
         self.autoInstallNativeHelper = autoInstallNativeHelper
         self.batteryReader = batteryReader
+        self.powerFlowClock = powerFlowClock
         // Fixture tests can retain deterministic snapshots; production uses
         // short-lived, read-only AppleSMC power rails with registry fallback.
         self.powerFlowReader = powerFlowReader ?? (autoInstallNativeHelper
@@ -352,33 +369,85 @@ final class ChargeManager: ObservableObject {
     /// previously enabled limiting; no automatic re-enable after manual
     /// disabling, logout or an unknown pre-existing firmware state.
     private func scheduleReconnectLimitResume() {
-        automaticReconnectApplyTask?.cancel()
-        automaticReconnectApplyTask = nil
-        guard started, !isPreparingToQuit, desiredLimitEnabled,
+        guard automaticReconnectApplyTask == nil,
+              started, !isPreparingToQuit, desiredLimitEnabled,
               UserDefaults.standard.bool(forKey: "nativeFirmwareWriteConfirmed"),
               isAdapterConnected, dynamicLastAC == true,
-              !isBusy, !fullOncePending, !helperNeedsUpgrade,
-              let state = currentState, !state.active,
-              !state.hasOriginalStateSnapshot, !state.restorePending,
-              state.writeSupported, !state.isActiveZeroed else { return }
+              !isBusy, !fullOncePending, !helperNeedsUpgrade, helperVersionVerified,
+              !helperStateUnknown, let state = currentState else { return }
+        // An AC-only deferred snapshot restore must finish before new limit
+        // writes. Never resume an unknown legacy or quit recovery task.
+        let pendingSnapshot = state.restorePending && state.hasOriginalStateSnapshot
+            && state.restoreSupported && state.writeSupported
+        let ready = !state.active && !state.hasOriginalStateSnapshot
+            && !state.restorePending && state.writeSupported && !state.isActiveZeroed
+        guard pendingSnapshot || ready else { return }
         let since = dynamicACStableSince ?? Date()
-        let remaining = max(0, dynamicSettleInterval - Date().timeIntervalSince(since))
+        // Shorten only an observed disconnect/reconnect in ordinary mode.
+        // Dynamic hold and startup/reboot retain their existing settling time.
+        let settle = observedDisconnect && !dynamicHoldEnabled
+            ? min(2.0, dynamicSettleInterval) : dynamicSettleInterval
+        let remaining = max(0, settle - Date().timeIntervalSince(since))
+        reconnectTaskGeneration &+= 1
+        let generation = reconnectTaskGeneration
         automaticReconnectApplyTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.reconnectTaskGeneration == generation {
+                    self.automaticReconnectApplyTask = nil
+                }
+            }
             try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-            guard !Task.isCancelled, let self, !self.isBusy,
+            guard !Task.isCancelled, !self.isBusy,
                   !self.isPreparingToQuit, self.desiredLimitEnabled,
                   self.isAdapterConnected, self.dynamicLastAC == true else { return }
             let a = self.batteryReader()
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit else { return }
             let b = self.batteryReader()
             guard a.isACConnected == true, b.isACConnected == true,
-                  (!self.dynamicHoldEnabled || b.precisePercent != nil) else { return }
-            guard let current = try? await self.backend.readState(),
-                  !current.active && !current.hasOriginalStateSnapshot,
-                  !current.restorePending && current.writeSupported,
-                  !current.isActiveZeroed,
-                  self.desiredLimitEnabled && self.isAdapterConnected else { return }
+                  (!self.dynamicHoldEnabled || (a.precisePercent != nil && b.precisePercent != nil)),
+                  let fresh = try? await self.backend.readState(),
+                  !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit,
+                  self.desiredLimitEnabled, self.dynamicLastAC == true,
+                  FirmwareLimitHelperProtocolVersion.isCompatible(fresh.helperVersion, build: fresh.helperBuildVersion)
+            else { return }
+
+            var current = fresh
+            if fresh.restorePending {
+                guard fresh.hasOriginalStateSnapshot, fresh.restoreSupported, fresh.writeSupported,
+                      self.batteryReader().isACConnected == true, !self.fullOncePending else { return }
+                // A dedicated Helper request is allowed to finish only an
+                // existing durable snapshot restore, never start a new one.
+                self.isBusy = true
+                self.activeOperation = .restoringLimit
+                do {
+                    current = try await self.backend.completePendingACRestore()
+                } catch {
+                    NSLog("MauLeaf AC reconnect recovery deferred: %@", String(describing: error))
+                    self.isBusy = false
+                    self.activeOperation = nil
+                    // Existing 20s safety fallback can retry; no hot loop.
+                    return
+                }
+                self.isBusy = false
+                self.activeOperation = nil
+                guard FirmwareLimitHelperProtocolVersion.isCompatible(current.helperVersion, build: current.helperBuildVersion)
+                else { return }
+                self.currentState = current
+                self.backendReady = current.writeSupported
+                self.restoreReady = current.restoreSupported
+            }
+            guard !Task.isCancelled, !self.isBusy, !self.isPreparingToQuit,
+                  self.desiredLimitEnabled, !self.fullOncePending,
+                  self.dynamicLastAC == true, self.isAdapterConnected,
+                  self.batteryReader().isACConnected == true,
+                  !current.active, !current.hasOriginalStateSnapshot,
+                  !current.restorePending, current.writeSupported, !current.isActiveZeroed
+            else { return }
+            self.currentState = current
+            self.backendReady = current.writeSupported
+            self.restoreReady = current.restoreSupported
             await self.applyLimit(self.limit)
         }
     }
@@ -473,6 +542,7 @@ final class ChargeManager: ObservableObject {
         dynamicLastAC = external
         switch external {
         case .some(false):
+            observedDisconnect = true
             limitDebounce?.cancel()
             limitDebounce = nil
             dynamicACStableSince = nil
@@ -799,9 +869,14 @@ final class ChargeManager: ObservableObject {
     #endif
 
     func setPanelVisible(_ visible: Bool) {
+        let wasLive = usesLivePowerFlow
         panelVisible = visible
         restartPowerFlowTimer()
         if visible {
+            if usesLivePowerFlow && !wasLive { prepareLivePowerFlowPresentation() }
+            // A synchronous registry read still detects actual AC changes
+            // before the next frame; it cannot replace a valid live cache
+            // solely because IsCharging has not caught up.
             refresh()
             refreshPowerFlowOnly()
         }
@@ -810,9 +885,59 @@ final class ChargeManager: ObservableObject {
     /// Short-lived read-only AppleSMC telemetry runs off the main thread.
     /// A generation check discards a result after closing the menu or quitting.
     /// Never call the privileged Helper or schedule firmware changes here.
+    private var usesLivePowerFlow: Bool {
+        started && panelVisible && showPowerFlow && !isPreparingToQuit
+    }
+
+    private func invalidatePowerFlowSampling() {
+        powerFlowGeneration &+= 1
+        lastLivePowerFlow = nil
+        powerFlowStabilizer.resetCandidate()
+    }
+
+    private func presentPowerFlow(_ flow: MauLeafPowerFlow) {
+        if powerFlow != flow { powerFlow = flow }
+    }
+
+    private func prepareLivePowerFlowPresentation() {
+        if let cached = lastLivePowerFlow,
+           let connected = latestBatteryObservation?.isACConnected,
+           cached.flow.externalConnected == connected {
+            let age = powerFlowClock() - cached.sampledAt
+            if age >= 0, age <= Self.powerFlowCacheMaxAge {
+                presentPowerFlow(cached.flow)
+                return
+            }
+        }
+        // Never render old watt values after a long-hidden panel. Keep the
+        // same-session confirmed topology for the next fresh observation,
+        // but do not reuse a pending transition from an expired sample.
+        lastLivePowerFlow = nil
+        powerFlowStabilizer.resetCandidate()
+        presentPowerFlow(MauLeafPowerFlow(snapshot: nil))
+    }
+
+    private func publishLivePowerFlow(_ sample: MauLeafPowerFlow) {
+        let now = powerFlowClock()
+        let stable = powerFlowStabilizer.accept(sample, at: now)
+        if stable.externalConnected != nil, stable.hasPowerReading {
+            lastLivePowerFlow = (stable, now)
+        } else {
+            lastLivePowerFlow = nil
+        }
+        presentPowerFlow(stable)
+    }
+
+    private func publishRegistryPowerFlow(_ sample: MauLeafPowerFlow) {
+        // The collapsed status remains available without live SMC polling.
+        // Do not let this lower-priority source overwrite the live filter,
+        // even when the panel has just been closed.
+        var registryFilter = MauLeafPowerFlowStabilizer()
+        presentPowerFlow(registryFilter.accept(sample, at: powerFlowClock(), immediate: true))
+    }
+
     private func refreshPowerFlowOnly() {
-        guard started, panelVisible, showPowerFlow, !isPreparingToQuit,
-              !powerFlowReadInFlight else { return }
+        guard usesLivePowerFlow, !isBusy, !powerFlowReadInFlight else { return }
         powerFlowReadInFlight = true
         let generation = powerFlowGeneration
         let read = powerFlowReader
@@ -821,9 +946,14 @@ final class ChargeManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.powerFlowReadInFlight = false
-                guard generation == self.powerFlowGeneration,
-                      self.panelVisible, self.showPowerFlow, !self.isPreparingToQuit else { return }
-                if self.powerFlow != sample { self.powerFlow = sample }
+                guard self.usesLivePowerFlow, !self.isBusy else { return }
+                guard generation == self.powerFlowGeneration else {
+                    // An operation or AC transition invalidated this sample.
+                    // Fetch a fresh sample only after the old worker returns.
+                    self.refreshPowerFlowOnly()
+                    return
+                }
+                self.publishLivePowerFlow(sample)
             }
         }
     }
@@ -831,6 +961,8 @@ final class ChargeManager: ObservableObject {
     private func restartPowerFlowTimer() {
         powerFlowTimer?.invalidate()
         powerFlowTimer = nil
+        // Visibility only cancels in-flight work; a recent confirmed live
+        // state and its candidate belong to the physical AC session.
         powerFlowGeneration &+= 1
         guard started, panelVisible, showPowerFlow, !isPreparingToQuit else { return }
         powerFlowTimer = Timer.scheduledTimer(
@@ -903,7 +1035,7 @@ final class ChargeManager: ObservableObject {
             }
 
             let once = try await backend.oneTimeChargeStatus()
-            guard !isPreparingToQuit else { return }
+            guard !isPreparingToQuit, !isBusy else { return }
             updateFromNativeState(state, oneTime: once, status: "已读取原生固件状态。")
         } catch {
             guard !isPreparingToQuit else { return }
@@ -1018,7 +1150,9 @@ final class ChargeManager: ObservableObject {
                 && state.hasOriginalStateSnapshot && !state.restorePending {
                 scheduleUnpluggedFirmwareRestore()
             } else if isAdapterConnected {
-                if state.hasOriginalStateSnapshot && !oneTime.pending
+                if state.restorePending {
+                    scheduleReconnectLimitResume()
+                } else if state.hasOriginalStateSnapshot && !oneTime.pending
                     && (state.active || needsManagedBootReapply) {
                     scheduleDynamicHoldReconciliation()
                 } else if !state.hasOriginalStateSnapshot {
@@ -1904,9 +2038,22 @@ final class ChargeManager: ObservableObject {
         updateDisplayedPowerFlow: Bool = true
     ) {
         let snapshot = batteryReader()
+        let physicalChanged = latestBatteryObservation?.isACConnected != snapshot.isACConnected
         recordPowerObservation(snapshot)
-        if updateDisplayedPowerFlow {
-            powerFlow = MauLeafPowerFlow(snapshot: snapshot)
+        if physicalChanged {
+            invalidatePowerFlowSampling()
+            // Physical plug/unplug is immediate, including while the live
+            // graph is open. Do not let older worker samples overwrite it.
+            let physicalSample = MauLeafPowerFlow(snapshot: snapshot)
+            presentPowerFlow(powerFlowStabilizer.accept(
+                physicalSample, at: powerFlowClock(), immediate: true
+            ))
+            refreshPowerFlowOnly()
+        } else if updateDisplayedPowerFlow && !usesLivePowerFlow {
+            // The collapsed status uses the registry without a new timer.
+            // While the graph is open, only live samples may update its watts
+            // and topology; ordinary registry events still drive safety/UI.
+            publishRegistryPowerFlow(MauLeafPowerFlow(snapshot: snapshot))
         }
         batteryPercent = snapshot.percent
         isAdapterConnected = snapshot.isACConnected == true

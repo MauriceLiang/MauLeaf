@@ -195,6 +195,7 @@ private enum ChargeManagerTests {
         try await testImmediatePowerEventRefresh()
         try await testFirstLaunchDefersAuthorization()
         try await testVisiblePanelPowerTimer()
+        try await testLivePowerFlowCacheAcrossPanelReopen()
         try await testMissingHelperQuitsWithoutAuthorization()
         try await testUnknownInstalledHelperDoesNotAssumeSafeState()
         try await testUpgradeRequiresExplicitEnable()
@@ -253,10 +254,11 @@ private enum ChargeManagerTests {
             percent: 80, isCharging: false, isFullyCharged: false,
             isACConnected: true, batteryPowerWatts: 0, adapterInputWatts: 8
         )
+        var registrySample = sample
         let manager = ChargeManager(
             backend: FixtureNativeFirmwareBackend(),
             autoInstallNativeHelper: false,
-            batteryReader: { sample },
+            batteryReader: { registrySample },
             powerFlowReader: {
                 reads.increment()
                 return MauLeafPowerFlow(snapshot: sample)
@@ -268,20 +270,115 @@ private enum ChargeManagerTests {
         manager.setPanelVisible(true)
         try check(manager.isPowerFlowTimerActiveForTesting,
                   "opening panel starts automatic two-second power polling")
-        try await wait { reads.count > 0 }
+        try await wait { reads.count > 0 && manager.powerFlow.mode == .adapter }
+        // Registry charge status lags the actual live pack measurement.
+        // Neither the event nor its two delayed rechecks may overwrite the graph.
+        registrySample = MauLeafBatterySnapshot(
+            percent: 80, isCharging: true, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 9, adapterInputWatts: 20
+        )
+        manager.simulatePowerSourceNotificationForTesting()
+        try check(manager.powerFlow.mode == .adapter,
+                  "registry notification cannot overwrite the open live power diagram")
         let beforeTick = reads.count
         try await Task.sleep(nanoseconds: 2_400_000_000)
         try check(reads.count > beforeTick,
                   "auto two-second refresh reads power sensors on the worker")
+        try check(manager.powerFlow.mode == .adapter && manager.powerFlow.adapterWatts == 8,
+                  "lagged registry rechecks cannot oscillate topology or replace live watts")
         manager.showPowerFlow = false
         try check(!manager.isPowerFlowTimerActiveForTesting,
                   "hiding the diagram stops power polling")
+        try check(manager.powerFlow.mode == .charging,
+                  "collapsed status still receives registry data without live polling")
         manager.showPowerFlow = true
         try check(manager.isPowerFlowTimerActiveForTesting,
                   "enabling the diagram restarts power polling")
         manager.setPanelVisible(false)
         try check(!manager.isPowerFlowTimerActiveForTesting,
                   "closing panel stops watts but retains independent firmware safety polling")
+    }
+
+    @MainActor
+    private static func testLivePowerFlowCacheAcrossPanelReopen() async throws {
+        let reads = PowerReadCounter()
+        var clock: TimeInterval = 100
+        // Reproduce disable-limit transition: actual current has resumed,
+        // but the registry still says connected and not charging.
+        let lagging = MauLeafBatterySnapshot(
+            percent: 83, isCharging: false, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 0, adapterInputWatts: 9
+        )
+        let charging = MauLeafBatterySnapshot(
+            percent: 83, isCharging: true, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 6, adapterInputWatts: 15
+        )
+        var registry = lagging
+        let manager = ChargeManager(
+            backend: FixtureNativeFirmwareBackend(), autoInstallNativeHelper: false,
+            batteryReader: { registry },
+            powerFlowReader: {
+                reads.increment()
+                return MauLeafPowerFlow(snapshot: charging)
+            },
+            observePowerSourceChanges: false,
+            powerFlowClock: { clock }
+        )
+        manager.start()
+        manager.setPanelVisible(true)
+        // First live measurement is a candidate, not yet confirmed.
+        try await wait { manager.powerFlow.adapterWatts == 15 }
+        try check(manager.powerFlow.mode == .adapter,
+                  "first positive live sample does not bypass fix4 confirmation")
+        clock += 2
+        // Closing/reopening between two samples must retain the candidate.
+        manager.setPanelVisible(false)
+        manager.simulatePowerSourceNotificationForTesting()
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.adapterWatts == 15,
+                  "reopening retains the recent live candidate's watts, not registry watts")
+        try await wait { manager.powerFlow.mode == .charging }
+        try check(manager.powerFlow.batteryWatts == 6 && manager.powerFlow.systemWatts == 9,
+                  "second spaced sample confirms real charging")
+        for _ in 0..<5 {
+            manager.setPanelVisible(false)
+            manager.simulatePowerSourceNotificationForTesting()
+            try check(manager.powerFlow.mode == .adapter,
+                      "closed registry status can update independently")
+            try check(!manager.isPowerFlowTimerActiveForTesting,
+                      "cache never requires a hidden sampling timer")
+            manager.setPanelVisible(true)
+            try check(manager.powerFlow.mode == .charging && manager.powerFlow.batteryWatts == 6,
+                      "short reopen preserves confirmed live charging despite lagging registry")
+        }
+        let beforeClose = reads.count
+        manager.setPanelVisible(false)
+        // Virtual time expires the cache without adding a wall-clock delay.
+        clock += 6
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode == .unavailable && !manager.powerFlow.hasPowerReading,
+                  "expired live watts never flash on reopening")
+        try await wait { reads.count > beforeClose && manager.powerFlow.mode == .charging }
+        try check(manager.powerFlow.batteryWatts == 6,
+                  "fresh sample restores the graph without a false adapter-only frame")
+        manager.setPanelVisible(false)
+        manager.isBusy = true
+        manager.isBusy = false
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode == .unavailable && !manager.powerFlow.hasPowerReading,
+                  "firmware operation invalidates previous live cache")
+        try await wait { manager.powerFlow.mode == .charging }
+        manager.setPanelVisible(false)
+        registry = MauLeafBatterySnapshot(
+            percent: 82, isCharging: false, isFullyCharged: false,
+            isACConnected: false, batteryPowerWatts: -5
+        )
+        manager.simulatePowerSourceNotificationForTesting()
+        try check(manager.powerFlow.mode == .battery, "real disconnect is immediate")
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode != .charging,
+                  "disconnect invalidates live charging cache across reopening")
+        manager.setPanelVisible(false)
     }
 
     @MainActor
@@ -597,7 +694,7 @@ private enum ChargeManagerTests {
         let manager = ChargeManager(
             backend: backend, autoInstallNativeHelper: false,
             batteryReader: { reading }, observePowerSourceChanges: false,
-            dynamicSettleInterval: 0.05
+            dynamicSettleInterval: 8.0
         )
         manager.start()
         try await wait { manager.backendReady && manager.currentState != nil }
@@ -634,6 +731,11 @@ private enum ChargeManagerTests {
             isACConnected: true, amperageMilliAmps: 400, precisePercent: 75.0
         )
         manager.simulatePowerSourceNotificationForTesting()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        try check(backend.applyCount == 1, "ordinary replug still waits for stable AC")
+        manager.simulatePowerSourceNotificationForTesting()
+        // The shared wait helper times out after about 3 seconds: a return
+        // to the old 8-second reconnect delay would fail this regression.
         try await wait { backend.applyCount == 2 && !manager.isBusy }
         try check(backend.state.active && backend.state.upper == 80
                   && backend.state.lower == 78 && manager.hasOriginalStateSnapshot,
@@ -696,14 +798,16 @@ private enum ChargeManagerTests {
         try check(!backend.state.active && manager.hasOriginalStateSnapshot
                   && !manager.isError && manager.popoverLimitStatus.source == "等待接电恢复",
                   "verified inactive pending zero restore uses the status pill without duplicate error feedback")
+        // No background tick or manual restore: AC event must complete it.
         backend.acConnected = true
-        _ = try await backend.restoreOriginalState()
         battery = MauLeafBatterySnapshot(
             percent: 75, isCharging: true, isFullyCharged: false,
             isACConnected: true, precisePercent: 75
         )
         manager.simulatePowerSourceNotificationForTesting()
         try await wait { backend.applyCount == 2 && backend.state.active && !manager.isBusy }
+        try check(backend.reconnectRestoreCount == 1 && !manager.restorePending,
+                  "AC event actively completes the pending restore without panel or 20s monitor")
         manager.toggleLimitFromCard()
         try await wait { !manager.hasOriginalStateSnapshot && !manager.isBusy }
         UserDefaults.standard.set(false, forKey: "nativeFirmwareWriteConfirmed")
@@ -1033,7 +1137,12 @@ private enum ChargeManagerTests {
 
     @MainActor
     private static func testOutdatedBuildWithCompatibleProtocolUpgrades() async throws {
-        try check(FirmwareLimitHelperProtocolVersion.isCompatible(9, build: "1.8.0")
+        try check(FirmwareLimitHelperProtocolVersion.isCompatible(FirmwareLimitHelperProtocolVersion.current, build: FirmwareLimitHelperBuildVersion.current)
+                  && !FirmwareLimitHelperProtocolVersion.isCompatible(9, build: "1.8.1")
+                  && FirmwareLimitHelperProtocolVersion.canUpgradeFrom(9, build: "1.8.1")
+                  && !FirmwareLimitHelperProtocolVersion.isCompatible(FirmwareLimitHelperProtocolVersion.current, build: "1.8.1")
+                  && !FirmwareLimitHelperProtocolVersion.isCompatible(9, build: "1.8.0")
+                  && FirmwareLimitHelperProtocolVersion.canUpgradeFrom(9, build: "1.8.0")
                   && !FirmwareLimitHelperProtocolVersion.isCompatible(8, build: "1.4.9")
                   && !FirmwareLimitHelperProtocolVersion.isCompatible(8, build: "1.5.2")
                   && !FirmwareLimitHelperProtocolVersion.isCompatible(8, build: nil)

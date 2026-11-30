@@ -8,6 +8,7 @@ import QuartzCore
 final class ChargeManager: ObservableObject {
     /// Status Trio-style fast read-only watt sampling while the panel is open.
     static let powerFlowRefreshInterval: TimeInterval = 2
+    private static let powerFlowCacheMaxAge: TimeInterval = 5
 
     @Published var batteryPercent: Int?
     @Published var batteryStateText = "正在读取电池状态…"
@@ -27,6 +28,8 @@ final class ChargeManager: ObservableObject {
             restartPowerFlowTimer()
             if panelVisible {
                 if showPowerFlow {
+                    prepareLivePowerFlowPresentation()
+                    readSystemBattery(allowDynamicScheduling: false)
                     refreshPowerFlowOnly()
                 } else {
                     // Update the status badge immediately from the native
@@ -103,6 +106,7 @@ final class ChargeManager: ObservableObject {
     private let autoInstallNativeHelper: Bool
     private let batteryReader: () -> MauLeafBatterySnapshot
     private let powerFlowReader: () -> MauLeafPowerFlow
+    private let powerFlowClock: () -> TimeInterval
     private let observePowerSourceChanges: Bool
     private var powerSourceObserver: MauLeafPowerSourceObserver?
     private var powerRecheckTask: Task<Void, Never>?
@@ -119,7 +123,9 @@ final class ChargeManager: ObservableObject {
     private var powerFlowTimer: Timer?
     private var powerFlowGeneration = 0
     private var powerFlowReadInFlight = false
+    // Registry-only status never mutates the live diagram's filter or cache.
     private var powerFlowStabilizer = MauLeafPowerFlowStabilizer()
+    private var lastLivePowerFlow: (flow: MauLeafPowerFlow, sampledAt: TimeInterval)?
     private var limitDebounce: Task<Void, Never>?
     private var latestBatteryObservation: MauLeafBatterySnapshot?
     private var consecutiveDischargeReadings = 0
@@ -174,11 +180,13 @@ final class ChargeManager: ObservableObject {
         powerFlowReader: (() -> MauLeafPowerFlow)? = nil,
         observePowerSourceChanges: Bool? = nil,
         dynamicSettleInterval: TimeInterval = 8.0,
-        rebootSettleInterval: TimeInterval = 15.0
+        rebootSettleInterval: TimeInterval = 15.0,
+        powerFlowClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.backend = backend
         self.autoInstallNativeHelper = autoInstallNativeHelper
         self.batteryReader = batteryReader
+        self.powerFlowClock = powerFlowClock
         // Fixture tests can retain deterministic snapshots; production uses
         // short-lived, read-only AppleSMC power rails with registry fallback.
         self.powerFlowReader = powerFlowReader ?? (autoInstallNativeHelper
@@ -861,9 +869,14 @@ final class ChargeManager: ObservableObject {
     #endif
 
     func setPanelVisible(_ visible: Bool) {
+        let wasLive = usesLivePowerFlow
         panelVisible = visible
         restartPowerFlowTimer()
         if visible {
+            if usesLivePowerFlow && !wasLive { prepareLivePowerFlowPresentation() }
+            // A synchronous registry read still detects actual AC changes
+            // before the next frame; it cannot replace a valid live cache
+            // solely because IsCharging has not caught up.
             refresh()
             refreshPowerFlowOnly()
         }
@@ -878,14 +891,49 @@ final class ChargeManager: ObservableObject {
 
     private func invalidatePowerFlowSampling() {
         powerFlowGeneration &+= 1
+        lastLivePowerFlow = nil
         powerFlowStabilizer.resetCandidate()
     }
 
-    private func publishPowerFlow(_ sample: MauLeafPowerFlow, immediate: Bool = false) {
-        let stable = powerFlowStabilizer.accept(
-            sample, at: ProcessInfo.processInfo.systemUptime, immediate: immediate
-        )
-        if powerFlow != stable { powerFlow = stable }
+    private func presentPowerFlow(_ flow: MauLeafPowerFlow) {
+        if powerFlow != flow { powerFlow = flow }
+    }
+
+    private func prepareLivePowerFlowPresentation() {
+        if let cached = lastLivePowerFlow,
+           let connected = latestBatteryObservation?.isACConnected,
+           cached.flow.externalConnected == connected {
+            let age = powerFlowClock() - cached.sampledAt
+            if age >= 0, age <= Self.powerFlowCacheMaxAge {
+                presentPowerFlow(cached.flow)
+                return
+            }
+        }
+        // Never render old watt values after a long-hidden panel. Keep the
+        // same-session confirmed topology for the next fresh observation,
+        // but do not reuse a pending transition from an expired sample.
+        lastLivePowerFlow = nil
+        powerFlowStabilizer.resetCandidate()
+        presentPowerFlow(MauLeafPowerFlow(snapshot: nil))
+    }
+
+    private func publishLivePowerFlow(_ sample: MauLeafPowerFlow) {
+        let now = powerFlowClock()
+        let stable = powerFlowStabilizer.accept(sample, at: now)
+        if stable.externalConnected != nil, stable.hasPowerReading {
+            lastLivePowerFlow = (stable, now)
+        } else {
+            lastLivePowerFlow = nil
+        }
+        presentPowerFlow(stable)
+    }
+
+    private func publishRegistryPowerFlow(_ sample: MauLeafPowerFlow) {
+        // The collapsed status remains available without live SMC polling.
+        // Do not let this lower-priority source overwrite the live filter,
+        // even when the panel has just been closed.
+        var registryFilter = MauLeafPowerFlowStabilizer()
+        presentPowerFlow(registryFilter.accept(sample, at: powerFlowClock(), immediate: true))
     }
 
     private func refreshPowerFlowOnly() {
@@ -905,7 +953,7 @@ final class ChargeManager: ObservableObject {
                     self.refreshPowerFlowOnly()
                     return
                 }
-                self.publishPowerFlow(sample)
+                self.publishLivePowerFlow(sample)
             }
         }
     }
@@ -913,7 +961,9 @@ final class ChargeManager: ObservableObject {
     private func restartPowerFlowTimer() {
         powerFlowTimer?.invalidate()
         powerFlowTimer = nil
-        invalidatePowerFlowSampling()
+        // Visibility only cancels in-flight work; a recent confirmed live
+        // state and its candidate belong to the physical AC session.
+        powerFlowGeneration &+= 1
         guard started, panelVisible, showPowerFlow, !isPreparingToQuit else { return }
         powerFlowTimer = Timer.scheduledTimer(
             withTimeInterval: Self.powerFlowRefreshInterval, repeats: true
@@ -1994,13 +2044,16 @@ final class ChargeManager: ObservableObject {
             invalidatePowerFlowSampling()
             // Physical plug/unplug is immediate, including while the live
             // graph is open. Do not let older worker samples overwrite it.
-            publishPowerFlow(MauLeafPowerFlow(snapshot: snapshot), immediate: true)
+            let physicalSample = MauLeafPowerFlow(snapshot: snapshot)
+            presentPowerFlow(powerFlowStabilizer.accept(
+                physicalSample, at: powerFlowClock(), immediate: true
+            ))
             refreshPowerFlowOnly()
         } else if updateDisplayedPowerFlow && !usesLivePowerFlow {
             // The collapsed status uses the registry without a new timer.
             // While the graph is open, only live samples may update its watts
             // and topology; ordinary registry events still drive safety/UI.
-            publishPowerFlow(MauLeafPowerFlow(snapshot: snapshot), immediate: true)
+            publishRegistryPowerFlow(MauLeafPowerFlow(snapshot: snapshot))
         }
         batteryPercent = snapshot.percent
         isAdapterConnected = snapshot.isACConnected == true

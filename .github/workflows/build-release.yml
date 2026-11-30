@@ -55,7 +55,7 @@ jobs:
       - name: Build and verify arm64 DMG
         env:
           TARGET_ARCH: arm64
-          BUILD_NUMBER: ${{ (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry') && '1003004' || '8000' }}
+          BUILD_NUMBER: ${{ (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry') && '1003005' || '8000' }}
           FIX_CANDIDATE: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry' }}
         shell: bash
         run: |
@@ -73,7 +73,7 @@ jobs:
           export RELEASE_LABEL="${RELEASE_VERSION}-preview.${next_preview}"
           if [[ "$FIX_CANDIDATE" == "true" ]]; then
             [[ "$RELEASE_VERSION" == "1.3.0" ]] || exit 1
-            export RELEASE_LABEL="1.3.0-fix4"
+            export RELEASE_LABEL="1.3.0-fix5"
           fi
           echo "PR-only candidate: ${RELEASE_LABEL} (no release tag)"
           bash Scripts/ci/package-macos.sh
@@ -91,7 +91,7 @@ jobs:
           retention-days: 7
 
   # Temporary trusted-branch fix prerelease. Remove before merging.
-  publish-fix4:
+  publish-fix5:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v1.3.0-magsafe-led-retry'
     needs: [test, package-smoke]
     runs-on: ubuntu-latest
@@ -112,9 +112,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag=v1.3.0-fix4
+          tag=v1.3.0-fix5
           test "$(git rev-parse HEAD)" = "$FIX_SHA"
-          test -s artifacts/MauLeaf-1.3.0-fix4-macos-arm64.dmg
+          test -s artifacts/MauLeaf-1.3.0-fix5-macos-arm64.dmg
           test "$(tr -d '[:space:]' < VERSION)" = "1.3.0"
           grep -Fq 'static let current = "1.8.2"' Sources/Helper/FirmwareLimitHelperProtocol.swift
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 || gh release view "$tag" >/dev/null 2>&1; then
@@ -122,7 +122,7 @@ jobs:
             exit 1
           fi
           (cd artifacts && sha256sum *.dmg > SHA256SUMS.txt)
-          gh release create "$tag" artifacts/MauLeaf-1.3.0-fix4-macos-arm64.dmg artifacts/SHA256SUMS.txt --target "$FIX_SHA" --prerelease --title "MauLeaf $tag (Preview)" --notes-file docs/releases/v1.3.0-fix4.md
+          gh release create "$tag" artifacts/MauLeaf-1.3.0-fix5-macos-arm64.dmg artifacts/SHA256SUMS.txt --target "$FIX_SHA" --prerelease --title "MauLeaf $tag (Preview)" --notes-file docs/releases/v1.3.0-fix5.md
           mkdir verified-release
           gh release download "$tag" --pattern '*.dmg' --pattern SHA256SUMS.txt --dir verified-release
           (cd verified-release && sha256sum -c SHA256SUMS.txt)

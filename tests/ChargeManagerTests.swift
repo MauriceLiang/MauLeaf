@@ -195,6 +195,7 @@ private enum ChargeManagerTests {
         try await testImmediatePowerEventRefresh()
         try await testFirstLaunchDefersAuthorization()
         try await testVisiblePanelPowerTimer()
+        try await testLivePowerFlowCacheAcrossPanelReopen()
         try await testMissingHelperQuitsWithoutAuthorization()
         try await testUnknownInstalledHelperDoesNotAssumeSafeState()
         try await testUpgradeRequiresExplicitEnable()
@@ -269,7 +270,7 @@ private enum ChargeManagerTests {
         manager.setPanelVisible(true)
         try check(manager.isPowerFlowTimerActiveForTesting,
                   "opening panel starts automatic two-second power polling")
-        try await wait { reads.count > 0 }
+        try await wait { reads.count > 0 && manager.powerFlow.mode == .adapter }
         // Registry charge status lags the actual live pack measurement.
         // Neither the event nor its two delayed rechecks may overwrite the graph.
         registrySample = MauLeafBatterySnapshot(
@@ -296,6 +297,88 @@ private enum ChargeManagerTests {
         manager.setPanelVisible(false)
         try check(!manager.isPowerFlowTimerActiveForTesting,
                   "closing panel stops watts but retains independent firmware safety polling")
+    }
+
+    @MainActor
+    private static func testLivePowerFlowCacheAcrossPanelReopen() async throws {
+        let reads = PowerReadCounter()
+        var clock: TimeInterval = 100
+        // Reproduce disable-limit transition: actual current has resumed,
+        // but the registry still says connected and not charging.
+        let lagging = MauLeafBatterySnapshot(
+            percent: 83, isCharging: false, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 0, adapterInputWatts: 9
+        )
+        let charging = MauLeafBatterySnapshot(
+            percent: 83, isCharging: true, isFullyCharged: false,
+            isACConnected: true, batteryPowerWatts: 6, adapterInputWatts: 15
+        )
+        var registry = lagging
+        let manager = ChargeManager(
+            backend: FixtureNativeFirmwareBackend(), autoInstallNativeHelper: false,
+            batteryReader: { registry },
+            powerFlowReader: {
+                reads.increment()
+                return MauLeafPowerFlow(snapshot: charging)
+            },
+            observePowerSourceChanges: false,
+            powerFlowClock: { clock }
+        )
+        manager.start()
+        manager.setPanelVisible(true)
+        // First live measurement is a candidate, not yet confirmed.
+        try await wait { manager.powerFlow.adapterWatts == 15 }
+        try check(manager.powerFlow.mode == .adapter,
+                  "first positive live sample does not bypass fix4 confirmation")
+        clock += 2
+        // Closing/reopening between two samples must retain the candidate.
+        manager.setPanelVisible(false)
+        manager.simulatePowerSourceNotificationForTesting()
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.adapterWatts == 15,
+                  "reopening retains the recent live candidate's watts, not registry watts")
+        try await wait { manager.powerFlow.mode == .charging }
+        try check(manager.powerFlow.batteryWatts == 6 && manager.powerFlow.systemWatts == 9,
+                  "second spaced sample confirms real charging")
+        for _ in 0..<5 {
+            manager.setPanelVisible(false)
+            manager.simulatePowerSourceNotificationForTesting()
+            try check(manager.powerFlow.mode == .adapter,
+                      "closed registry status can update independently")
+            try check(!manager.isPowerFlowTimerActiveForTesting,
+                      "cache never requires a hidden sampling timer")
+            manager.setPanelVisible(true)
+            try check(manager.powerFlow.mode == .charging && manager.powerFlow.batteryWatts == 6,
+                      "short reopen preserves confirmed live charging despite lagging registry")
+        }
+        let beforeClose = reads.count
+        manager.setPanelVisible(false)
+        // Virtual time expires the cache without adding a wall-clock delay.
+        clock += 6
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode == .unavailable && !manager.powerFlow.hasPowerReading,
+                  "expired live watts never flash on reopening")
+        try await wait { reads.count > beforeClose && manager.powerFlow.mode == .charging }
+        try check(manager.powerFlow.batteryWatts == 6,
+                  "fresh sample restores the graph without a false adapter-only frame")
+        manager.setPanelVisible(false)
+        manager.isBusy = true
+        manager.isBusy = false
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode == .unavailable && !manager.powerFlow.hasPowerReading,
+                  "firmware operation invalidates previous live cache")
+        try await wait { manager.powerFlow.mode == .charging }
+        manager.setPanelVisible(false)
+        registry = MauLeafBatterySnapshot(
+            percent: 82, isCharging: false, isFullyCharged: false,
+            isACConnected: false, batteryPowerWatts: -5
+        )
+        manager.simulatePowerSourceNotificationForTesting()
+        try check(manager.powerFlow.mode == .battery, "real disconnect is immediate")
+        manager.setPanelVisible(true)
+        try check(manager.powerFlow.mode != .charging,
+                  "disconnect invalidates live charging cache across reopening")
+        manager.setPanelVisible(false)
     }
 
     @MainActor
